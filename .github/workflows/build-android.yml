@@ -2,7 +2,7 @@ name: DZ Live Android
 on:
   push:
     paths:
-      - 'DZLiveStudio.zip'
+      - '**/*.[zZ][iI][pP]'
       - '.github/workflows/build-android.yml'
       - 'app/**'
       - 'gradle/**'
@@ -18,32 +18,64 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Expand DZLiveStudio.zip or build checked-out source
+      - name: Locate and verify DZ Live Android project
         id: prepare
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -f DZLiveStudio.zip ]]; then
-            python3 - <<'PY'
+          python3 - <<'PY'
+          import hashlib, os, shutil, tempfile, re
           from pathlib import Path
-          from zipfile import ZipFile
-          target = Path("android-project").resolve()
-          target.mkdir()
-          with ZipFile("DZLiveStudio.zip") as z:
-              if sum(f.file_size for f in z.infolist()) > 150000000:
-                  raise SystemExit("Archive too large")
-              for f in z.infolist():
-                  if not (target/f.filename).resolve().is_relative_to(target):
-                      raise SystemExit("Unsafe ZIP path")
-              z.extractall(target)
+          from zipfile import ZipFile, BadZipFile
+          required = {'gradlew','gradle/wrapper/gradle-wrapper.jar','app/build.gradle',
+                      'app/src/main/java/dz/live/Cast.java','app/src/main/java/dz/live/Main.java'}
+          candidates = []
+          for path in sorted(Path('.').rglob('*')):
+              if path.suffix.lower() != '.zip' or path.is_symlink() or not path.is_file():
+                  continue
+              print('Checking', ascii(str(path)))
+              try:
+                  with ZipFile(path) as z:
+                      names = set(z.namelist())
+                      if sum(x.file_size for x in z.infolist()) > 150000000:
+                          continue
+                      for name in names:
+                          if name != 'gradlew' and not name.endswith('/gradlew'):
+                              continue
+                          prefix = name[:-7]
+                          if not all(prefix+x in names for x in required):
+                              continue
+                          gradle = z.read(prefix+'app/build.gradle').decode()
+                          version = re.search(r'(?m)^\s*versionCode\s+(\d+)',gradle)
+                          if "dz.live.studio" in gradle and version:
+                              candidates.append((int(version[1]),path,prefix))
+              except (BadZipFile,RuntimeError,UnicodeError):
+                  print('Unreadable archive',ascii(str(path)))
+          if candidates:
+              best = max(x[0] for x in candidates)
+              choices = [x for x in candidates if x[0]==best]
+              if len(choices)>1 and len({hashlib.file_digest(p.open('rb'),'sha256').digest() for _,p,_ in choices})>1:
+                  raise SystemExit('::error::Multiple different DZ builds with same versionCode. Keep only the desired ZIP.')
+              version,path,prefix=choices[0]
+              print('Building',ascii(str(path)),'versionCode',version)
+              target=Path(tempfile.mkdtemp(prefix='dz-',dir=os.environ['RUNNER_TEMP'])).resolve()
+              with ZipFile(path) as z:
+                  for item in z.infolist():
+                      if not item.filename.startswith(prefix) or item.is_dir():
+                          continue
+                      dest=(target/item.filename[len(prefix):]).resolve()
+                      if not dest.is_relative_to(target):
+                          raise SystemExit('Unsafe ZIP path')
+                      dest.parent.mkdir(exist_ok=True,parents=True)
+                      with z.open(item) as src, dest.open('xb') as out:
+                          shutil.copyfileobj(src,out)
+          elif all(Path(x).is_file() for x in required):
+              target=Path.cwd()
+          else:
+              raise SystemExit('::error::No DZ Android project found. Upload DZLiveStudio.zip to this branch. The Bridge ZIP alone cannot build an APK.')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as out:
+              print('dir='+str(target),file=out)
           PY
-            echo "dir=android-project" >> "$GITHUB_OUTPUT"
-          elif [[ -f app/build.gradle ]]; then
-            echo "dir=." >> "$GITHUB_OUTPUT"
-          else
-            echo "::error::Upload DZLiveStudio.zip at the repository root"
-            exit 1
-          fi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
